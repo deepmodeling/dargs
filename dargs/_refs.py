@@ -162,6 +162,10 @@ def resolve_ref(d: dict, context: TraversalContext) -> TraversalContext:
         d.clear()
         d.update(merged)
 
+    # Record the resolved mapping's own provenance so repeated resolve_ref
+    # calls on ``d`` stay idempotent instead of reverting to an outer origin.
+    origins[id(d)] = (base_dir, ref_chain)
+
     return context.with_mapping_origins(origins).with_ref_state(
         ref_base_dir=base_dir,
         ref_chain=ref_chain,

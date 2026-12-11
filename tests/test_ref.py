@@ -7,8 +7,11 @@ import json
 import os
 import tempfile
 import unittest
+from typing import Dict
 
 from dargs import Argument
+from dargs.check import check
+from dargs.dargs import ArgumentTypeError, ArgumentValueError
 
 
 class TestRef(unittest.TestCase):
@@ -340,6 +343,166 @@ class TestRef(unittest.TestCase):
         result = ca.normalize({"base": {"$ref": outer_path}}, allow_ref=True)
 
         self.assertEqual(result["base"]["nested"]["value"], 11)
+
+    def test_ref_check_extra_check_and_nested_extra_check(self) -> None:
+        """check() and nested subfields run extra_check on resolved $ref data."""
+        ref_path = self._write_json("ref_extra_ok.json", {"sub1": 5})
+        bad_path = self._write_json("ref_extra_bad.json", {"sub1": 0})
+        child = Argument(
+            "base",
+            dict,
+            [Argument("sub1", int)],
+            extra_check=lambda value: value["sub1"] == 5,
+        )
+        parent = Argument("root", dict, [child])
+
+        child.check({"base": {"$ref": ref_path}}, allow_ref=True)
+        parent.check({"root": {"base": {"$ref": ref_path}}}, allow_ref=True)
+        parent.check_value({"base": {"$ref": ref_path}}, allow_ref=True)
+
+        with self.assertRaises(ArgumentValueError):
+            child.check({"base": {"$ref": bad_path}}, allow_ref=True)
+        with self.assertRaises(ArgumentValueError):
+            parent.check_value({"base": {"$ref": bad_path}}, allow_ref=True)
+
+    def test_ref_typed_dict_check(self) -> None:
+        """Typed mapping annotations validate the resolved $ref mapping."""
+        good_path = self._write_json("ref_typed_ok.json", {"a": 1, "b": 2})
+        bad_path = self._write_json("ref_typed_bad.json", {"a": "not_int"})
+        ca = Argument("weights", Dict[str, int])
+
+        ca.check({"weights": {"$ref": good_path}}, allow_ref=True)
+        with self.assertRaises(ArgumentTypeError):
+            ca.check({"weights": {"$ref": bad_path}}, allow_ref=True)
+
+    def test_ref_nested_dir_chain_with_extra_check(self) -> None:
+        """Nested refs across directories keep their own base dir after pre-resolution."""
+        dir_a = os.path.join(self._tmpdir, "dir_a")
+        dir_b = os.path.join(self._tmpdir, "dir_b")
+        cwd_dir = os.path.join(self._tmpdir, "cwd_chain")
+        os.mkdir(dir_a)
+        os.mkdir(dir_b)
+        os.mkdir(cwd_dir)
+
+        with open(os.path.join(dir_b, "leaf.json"), "w") as f:
+            json.dump({"val": 42}, f)
+        with open(os.path.join(dir_a, "leaf.json"), "w") as f:
+            json.dump({"val": "wrong_a"}, f)
+        with open(os.path.join(cwd_dir, "leaf.json"), "w") as f:
+            json.dump({"val": "wrong_cwd"}, f)
+        with open(os.path.join(dir_b, "child.json"), "w") as f:
+            json.dump({"flag": 1, "leaf": {"$ref": "leaf.json"}}, f)
+        outer_path = os.path.join(dir_a, "outer.json")
+        with open(outer_path, "w") as f:
+            json.dump({"child": {"$ref": "../dir_b/child.json"}}, f)
+
+        child = Argument(
+            "child",
+            dict,
+            [
+                Argument("flag", int),
+                Argument("leaf", dict, [Argument("val", int)]),
+            ],
+            extra_check=lambda value: value["flag"] == 1,
+        )
+        root = Argument("root", dict, [child])
+
+        original_cwd = os.getcwd()
+        try:
+            os.chdir(cwd_dir)
+            root.check({"root": {"$ref": outer_path}}, allow_ref=True)
+        finally:
+            os.chdir(original_cwd)
+
+    def test_ref_repeat_dict(self) -> None:
+        """Repeat-dict arguments support $ref in check, normalize, and check()."""
+        items_dir = os.path.join(self._tmpdir, "items_dir")
+        os.mkdir(items_dir)
+        with open(os.path.join(items_dir, "item1.json"), "w") as f:
+            json.dump({"x": 1}, f)
+        items_path = os.path.join(items_dir, "items.json")
+        with open(items_path, "w") as f:
+            json.dump(
+                {
+                    "item1": {"$ref": "item1.json"},
+                    "item2": {},
+                },
+                f,
+            )
+        items_with_comment_path = os.path.join(items_dir, "items_comment.json")
+        with open(items_with_comment_path, "w") as f:
+            json.dump(
+                {
+                    "_comment": "ignored",
+                    "item1": {"$ref": "item1.json"},
+                    "item2": {},
+                },
+                f,
+            )
+
+        ca = Argument(
+            "base",
+            dict,
+            [Argument("x", int, optional=True, default=7)],
+            repeat=True,
+            extra_check=lambda value: "item1" in value,
+        )
+
+        # Disabled by default for repeat-dict containers too.
+        with self.assertRaises(ValueError):
+            ca.check({"base": {"$ref": items_path}})
+        with self.assertRaises(ValueError):
+            ca.check_value({"$ref": items_path})
+        with self.assertRaises(ValueError):
+            ca.normalize_value({"$ref": items_path})
+
+        ca.check({"base": {"$ref": items_path}}, allow_ref=True)
+        normalized = ca.normalize(
+            {"base": {"$ref": items_with_comment_path}},
+            trim_pattern="_*",
+            allow_ref=True,
+        )
+        self.assertEqual(
+            normalized,
+            {"base": {"item1": {"x": 1}, "item2": {"x": 7}}},
+        )
+        normalized_val = ca.normalize_value(
+            {"$ref": items_with_comment_path},
+            trim_pattern="_*",
+            allow_ref=True,
+        )
+        self.assertEqual(
+            normalized_val,
+            {"item1": {"x": 1}, "item2": {"x": 7}},
+        )
+        checked = check(ca, {"$ref": items_with_comment_path}, allow_ref=True)
+        self.assertEqual(checked, {"item1": {"x": 1}, "item2": {"x": 7}})
+
+    def test_ref_normalize_without_other_transforms(self) -> None:
+        """normalize/normalize_value resolve $ref even when alias/default/trim are off."""
+        ref_path = self._write_json("ref_noop_norm.json", {"sub1": 3})
+        ca = Argument("base", dict, [Argument("sub1", int)])
+
+        self.assertEqual(
+            ca.normalize(
+                {"base": {"$ref": ref_path}},
+                do_alias=False,
+                do_default=False,
+                trim_pattern=None,
+                allow_ref=True,
+            ),
+            {"base": {"sub1": 3}},
+        )
+        self.assertEqual(
+            ca.normalize_value(
+                {"$ref": ref_path},
+                do_alias=False,
+                do_default=False,
+                trim_pattern=None,
+                allow_ref=True,
+            ),
+            {"sub1": 3},
+        )
 
 
 if __name__ == "__main__":

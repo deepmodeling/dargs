@@ -376,6 +376,16 @@ class Argument:
             context,
         )
 
+    def _accepts_dict(self) -> bool:
+        """Return whether ``dict`` is among the accepted dtypes.
+
+        Returns
+        -------
+        bool
+            True if ``dict`` or a parameterized ``dict`` annotation is accepted.
+        """
+        return any(dt is dict or get_origin(dt) is dict for dt in self.dtype)
+
     def _traverse(
         self,
         argdict: dict,
@@ -392,6 +402,15 @@ class Argument:
         key_hook(self, argdict, path)
         if self.name in argdict:
             value = argdict[self.name]
+            value_context = context
+            if isinstance(value, dict) and (
+                context.allow_ref or ("$ref" in value and self._accepts_dict())
+            ):
+                # Resolve mapping references (or reject disabled ``$ref`` keys
+                # on dict arguments) before running ``value_hook`` so type
+                # checks (such as ``dict[str, int]``) and ``extra_check``
+                # inspect the loaded contents rather than the raw ``$ref`` stub.
+                value_context = resolve_ref(value, context)
             value_hook(self, value, path)
             newpath = [*path, self.name]
             self._traverse_value(
@@ -401,7 +420,7 @@ class Argument:
                 sub_hook,
                 variant_hook,
                 newpath,
-                context,
+                value_context,
             )
 
     def traverse_value(
@@ -467,11 +486,12 @@ class Argument:
                     context,
                 )
         elif self.repeat and isinstance(value, dict):
+            ref_context = resolve_ref(value, context)
             # Repeat dictionaries use their keys as item names. Trim comment or
             # metadata entries before visiting items, since those entries may
             # not contain dictionaries and must not be type-checked as items.
-            if context.trim_pattern is not None:
-                trim_by_pattern(value, context.trim_pattern)
+            if ref_context.trim_pattern is not None:
+                trim_by_pattern(value, ref_context.trim_pattern)
             for kk, item in value.items():
                 self._traverse_sub(
                     item,
@@ -480,7 +500,7 @@ class Argument:
                     sub_hook,
                     variant_hook,
                     [*path, kk],
-                    context,
+                    ref_context,
                 )
 
     def _traverse_sub(
@@ -607,6 +627,8 @@ class Argument:
             # its extra check; traversal only resolves descendants.
             if isinstance(value, dict):
                 context = resolve_ref(value, context)
+        elif isinstance(value, dict) and "$ref" in value and self._accepts_dict():
+            resolve_ref(value, context)
         # ``traverse_value`` only checks descendants, so validate the root value
         # explicitly before descending into any sub-fields or variants.
         self._check_data(value, [])
@@ -738,6 +760,8 @@ class Argument:
                 allow_ref=allow_ref,
                 _trim_pattern=trim_pattern,
             )
+        if allow_ref and not do_alias and not do_default and trim_pattern is None:
+            self.traverse(argdict, allow_ref=True)
         return argdict
 
     def normalize_value(
@@ -805,6 +829,8 @@ class Argument:
                 allow_ref=allow_ref,
                 _trim_pattern=trim_pattern,
             )
+        if allow_ref and not do_alias and not do_default and trim_pattern is None:
+            self.traverse_value(value, allow_ref=True)
         return value
 
     def _assign_default(self, argdict: dict, path: list[str] | None = None) -> None:
